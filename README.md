@@ -99,6 +99,14 @@ python btc_spot_pipeline.py
 | `EXPORT_CSV` | `false` | Enable CSV file export |
 | `DATA_DIR` | `exchange_data` | CSV output directory |
 
+## Behaviour Notes
+
+- All daily candles open at 00:00 UTC. OKX needs `bar=1Dutc` for this: its plain `1D` opens at 16:00 UTC.
+- The exit code is 0 only if everything was written; a failed connection, read or write exits with 1. One exchange being unreachable is not a failure.
+- Logs never include `DATABASE_URL` nor the driver's error text.
+- `scripts/recalc_okx_utc.py` repairs OKX candles stored before the `1Dutc` switch. Without options it only measures; see its docstring for `--apply` and `--revert`.
+- Tests: `python -m pytest -q tests` (needs `pytest`).
+
 ## Query Examples
 
 ```sql

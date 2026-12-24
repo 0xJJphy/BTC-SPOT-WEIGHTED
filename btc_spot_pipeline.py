@@ -5,8 +5,10 @@ Fetches OHLCV data from multiple exchanges, calculates weights and premiums,
 and stores everything in PostgreSQL.
 """
 
+import functools
 import os
 import io
+import sys
 import time
 import requests
 import pandas as pd
@@ -40,6 +42,51 @@ DATA_DIR = os.getenv("DATA_DIR", "exchange_data")
 # DATABASE LAYER
 # =============================================================================
 
+class DatabaseError(RuntimeError):
+    """A database read or write failed. Its message is always safe to print."""
+
+
+# libpq messages can quote parts of DATABASE_URL (host, user, or a badly escaped password), and the
+# logs of this repository are public: only these fixed descriptions are ever shown.
+_CONNECTION_CAUSES = (
+    ("password authentication failed", "authentication failed"),
+    ("could not translate host name", "host name not resolved"),
+    ("timeout expired", "timeout"),
+    ("connection timed out", "timeout"),
+    ("connection refused", "connection refused"),
+    ("network is unreachable", "network unreachable"),
+    ("server closed the connection", "server closed the connection"),
+    ("ssl", "SSL error"),
+    ("invalid", "invalid DATABASE_URL"),
+)
+
+
+def describe_db_error(exc: BaseException) -> str:
+    """Describe a database error without quoting the driver message."""
+    kind = type(exc).__name__
+    sqlstate = getattr(exc, "pgcode", None)
+    if sqlstate:
+        return f"{kind} (SQLSTATE {sqlstate})"
+    message = str(exc).lower()
+    for needle, cause in _CONNECTION_CAUSES:
+        if needle in message:
+            return f"{kind} ({cause})"
+    return kind
+
+
+def db_operation(fn):
+    """Turn any failure inside a database function into a DatabaseError with a safe message."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except DatabaseError:
+            raise
+        except Exception as e:
+            raise DatabaseError(f"{fn.__name__}: {describe_db_error(e)}") from None
+    return wrapper
+
+
 def get_db_connection():
     """Get PostgreSQL connection using psycopg2."""
     import psycopg2
@@ -56,13 +103,12 @@ def test_db_connection() -> bool:
         exchange_count = cur.fetchone()[0]
         cur.close()
         conn.close()
-        print(f"[DB] ✓ Connected successfully!")
+        print("[DB] Connected successfully!")
         print(f"[DB] PostgreSQL: {version.split(',')[0]}")
         print(f"[DB] Exchanges in DB: {exchange_count}")
         return True
     except Exception as e:
-        print(f"[DB] ✗ Connection FAILED: {e}")
-        print(f"[DB] DATABASE_URL: {DATABASE_URL[:40]}...")
+        print(f"[DB] Connection FAILED: {describe_db_error(e)}")
         return False
 
 
@@ -88,6 +134,7 @@ def get_or_create_symbol_id(cur, symbol_name: str) -> int:
                 (symbol_name, base, quote))
     return cur.fetchone()[0]
 
+@db_operation
 def upsert_ohlcv(df: pd.DataFrame, exchange: str, symbol: str):
     """Insert or update OHLCV data using normalized exchange_id/symbol_id."""
     if df is None or df.empty:
@@ -123,6 +170,7 @@ def upsert_ohlcv(df: pd.DataFrame, exchange: str, symbol: str):
     conn.close()
     print(f"[DB] Upserted {len(records)} rows for {exchange} {symbol}")
 
+@db_operation
 def upsert_aggregated(df: pd.DataFrame):
     """Insert or update aggregated USD candles."""
     if df is None or df.empty:
@@ -149,6 +197,7 @@ def upsert_aggregated(df: pd.DataFrame):
     conn.close()
     print(f"[DB] Upserted {len(records)} aggregated rows")
 
+@db_operation
 def upsert_weights(df: pd.DataFrame):
     """Insert or update exchange weights using normalized IDs (optimized)."""
     if df is None or df.empty:
@@ -203,6 +252,7 @@ def upsert_weights(df: pd.DataFrame):
     print(f"[DB] Upserted {len(records)} weight records")
 
 
+@db_operation
 def upsert_premiums(cb_prem: pd.DataFrame, kimchi_prem: pd.DataFrame):
     """Insert or update premium data."""
     import psycopg2.extras
@@ -257,24 +307,43 @@ def upsert_premiums(cb_prem: pd.DataFrame, kimchi_prem: pd.DataFrame):
     cur.close()
     conn.close()
 
+@db_operation
 def get_last_timestamp(exchange: str, symbol: str) -> Optional[datetime]:
-    """Get the last timestamp for an exchange/symbol pair from DB (normalized schema)."""
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT MAX(o.timestamp) 
-            FROM ohlcv_daily o
-            JOIN exchanges e ON o.exchange_id = e.id
-            JOIN symbols s ON o.symbol_id = s.id
-            WHERE e.name = %s AND s.name = %s
-        """, (exchange, symbol))
-        result = cur.fetchone()[0]
-        cur.close()
-        conn.close()
-        return result
-    except Exception:
-        return None
+    """Get the last timestamp for an exchange/symbol pair from DB (None only if it has no rows)."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT MAX(o.timestamp) 
+        FROM ohlcv_daily o
+        JOIN exchanges e ON o.exchange_id = e.id
+        JOIN symbols s ON o.symbol_id = s.id
+        WHERE e.name = %s AND s.name = %s
+    """, (exchange, symbol))
+    result = cur.fetchone()[0]
+    cur.close()
+    conn.close()
+    return result
+
+@db_operation
+def load_ohlcv_since(exchange: str, symbol: str, since: datetime) -> pd.DataFrame:
+    """Load stored UTC daily candles from `since` onwards.
+
+    Skips candles that do not open at 00:00 UTC: OKX rows stored before the switch to 1Dutc open at
+    16:00 and hold 16 hours of the following day.
+    """
+    conn = get_db_connection()
+    df = pd.read_sql("""
+        SELECT o.timestamp, o.open, o.high, o.low, o.close, o.volume,
+                e.name as exchange, s.name as symbol
+        FROM ohlcv_daily o
+        JOIN exchanges e ON o.exchange_id = e.id
+        JOIN symbols s ON o.symbol_id = s.id
+        WHERE e.name = %s AND s.name = %s AND o.timestamp >= %s
+          AND (o.timestamp AT TIME ZONE 'UTC')::time = '00:00'
+        ORDER BY timestamp
+    """, conn, params=(exchange, symbol, since))
+    conn.close()
+    return df
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -313,6 +382,11 @@ def normalize_ohlcv_rows(rows: List[List], symbol: str, exchange: str) -> pd.Dat
     df["exchange"] = exchange
     df = df.drop(columns=["ts_ms"]).drop_duplicates(subset=["timestamp"]).sort_values("timestamp")
     return df[["timestamp", "open", "high", "low", "close", "volume", "symbol", "exchange"]]
+
+def refetch_start(last_ts: datetime) -> datetime:
+    """Start of the UTC day before the last stored candle, to finalize partial candles."""
+    day = last_ts.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day - timedelta(days=1)
 
 def ensure_daily(df: pd.DataFrame) -> pd.DataFrame:
     """Ensure DataFrame has a 'date' column derived from timestamp."""
@@ -377,12 +451,15 @@ class BybitFetcher:
 
 
 class OKXFetcher:
-    """Fetch OHLCV from OKX API with pagination."""
+    """Fetch OHLCV from OKX API with pagination.
+
+    Daily candles must use bar=1Dutc: plain 1D opens at 16:00 UTC (00:00 UTC+8).
+    """
     BASE = "https://www.okx.com/api/v5/market/history-candles"
     BASE_RECENT = "https://www.okx.com/api/v5/market/candles"
 
     @staticmethod
-    def fetch(symbol: str = "BTC/USDT", interval: str = "1D", start_ms: Optional[int] = None) -> pd.DataFrame:
+    def fetch(symbol: str = "BTC/USDT", interval: str = "1Dutc", start_ms: Optional[int] = None) -> pd.DataFrame:
         okx_symbol = symbol.replace("/", "-")
         all_rows, seen_ts = [], set()
         
@@ -412,14 +489,13 @@ class OKXFetcher:
                 if js.get("code") != "0": break
                 data = js.get("data", [])
                 if not data: break
-                oldest = None
+                # The first page repeats the recent candles, so page by age and not by new rows
+                oldest = min(int(k[0]) for k in data)
                 for k in data:
                     t = int(k[0])
                     if t not in seen_ts:
                         seen_ts.add(t)
                         all_rows.append([t, k[1], k[2], k[3], k[4], k[5]])
-                        if oldest is None or t < oldest: oldest = t
-                if oldest is None: break
                 if start_ms and oldest <= start_ms: break
                 after_ts = oldest
                 time.sleep(0.15)
@@ -811,7 +887,17 @@ def export_to_csv(data: Dict[str, pd.DataFrame], aggregated: pd.DataFrame,
 # MAIN PIPELINE
 # =============================================================================
 
-def main():
+def main() -> int:
+    """Run the pipeline and return the process exit code (0 only if everything was written)."""
+    try:
+        return run_pipeline()
+    except DatabaseError as e:
+        print(f"[DB] FAILED: {e}")
+        print("Exiting due to database failure.")
+        return 1
+
+
+def run_pipeline() -> int:
     """Main pipeline execution."""
     print("=" * 60)
     print("BTC Spot Data Pipeline - Starting")
@@ -821,7 +907,7 @@ def main():
     print("\n=== Database Connection ===")
     if not test_db_connection():
         print("Exiting due to database connection failure.")
-        return
+        return 1
     
     # Default start for first run (2019-09-01)
     default_start_ms = to_ms(datetime(2019, 9, 1, tzinfo=timezone.utc))
@@ -832,8 +918,8 @@ def main():
         ("Binance", "BTC/USDC", BinanceFetcher.fetch, {"interval": "1d"}),
         ("Bybit", "BTC/USDT", BybitFetcher.fetch, {"interval": "D"}),
         ("Bybit", "BTC/USDC", BybitFetcher.fetch, {"interval": "D"}),
-        ("OKX", "BTC/USDT", OKXFetcher.fetch, {"interval": "1D"}),
-        ("OKX", "BTC/USDC", OKXFetcher.fetch, {"interval": "1D"}),
+        ("OKX", "BTC/USDT", OKXFetcher.fetch, {"interval": "1Dutc"}),
+        ("OKX", "BTC/USDC", OKXFetcher.fetch, {"interval": "1Dutc"}),
         ("Coinbase", "BTC/USD", CoinbaseFetcher.fetch, {"granularity_sec": 86400}),
         ("Crypto.com", "BTC/USDT", CryptoComFetcher.fetch, {"interval": "1D"}),
         ("Crypto.com", "BTC/USDC", CryptoComFetcher.fetch, {"interval": "1D"}),
@@ -860,7 +946,7 @@ def main():
         last_ts = get_last_timestamp(exch, sym)
         if last_ts is not None:
             # Re-fetch from 1 day before last timestamp to finalize partial candles
-            start_date = last_ts - timedelta(days=1)
+            start_date = refetch_start(last_ts)
             recalc_start_date = min(recalc_start_date, start_date)
             fetch_plan.append((exch, sym, fn, kwargs, start_date))
         else:
@@ -894,6 +980,8 @@ def main():
                         name = f"{exch} {sym}"
                         if exch == "Hyperliquid": name = "Hyperliquid BTC/USD"
                         named_usd_datasets.append((name, df))
+            except DatabaseError:
+                raise
             except Exception as e:
                 print(f"[{exch}] Error fetching {sym}: {e}")
         else:
@@ -909,6 +997,8 @@ def main():
                         name = f"{exch} {sym}"
                         if exch == "Hyperliquid": name = "Hyperliquid BTC/USD"
                         named_usd_datasets.append((name, df))
+            except DatabaseError:
+                raise
             except Exception as e:
                 print(f"[{exch}] Error fetching {sym}: {e}")
 
@@ -922,18 +1012,8 @@ def main():
             continue
             
         try:
-            conn = get_db_connection()
             # ONLY load from recalc_start_date onwards
-            df = pd.read_sql("""
-                SELECT o.timestamp, o.open, o.high, o.low, o.close, o.volume,
-                        e.name as exchange, s.name as symbol
-                FROM ohlcv_daily o
-                JOIN exchanges e ON o.exchange_id = e.id
-                JOIN symbols s ON o.symbol_id = s.id
-                WHERE e.name = %s AND s.name = %s AND o.timestamp >= %s
-                ORDER BY timestamp
-            """, conn, params=(exch, sym, recalc_start_date))
-            conn.close()
+            df = load_ohlcv_since(exch, sym, recalc_start_date)
             
             if not df.empty:
                 # Merge with existing fetched data if any
@@ -947,8 +1027,10 @@ def main():
                     # Add to aggregation list if not already there or update it
                     named_usd_datasets = [d for d in named_usd_datasets if d[0] != name]
                     named_usd_datasets.append((name, df))
+        except DatabaseError:
+            raise
         except Exception as e:
-            print(f"[{exch}] Error loading overlap from DB: {e}")
+            print(f"[{exch}] Error merging overlap: {e}")
 
     # 4. Fourth Pass: Filter everything to RECALC window to ensure consistency
     print(f"\n=== Filtering data to window: {recalc_start_date.date()} onwards ===")
@@ -971,7 +1053,7 @@ def main():
     all_dfs = [df for df in data.values() if df is not None and not df.empty]
     if not all_dfs:
         print("No data in current recalculation window!")
-        return
+        return 1
     
     # Fetch FX rates starting exactly from our window
     print("\n=== Fetching FX Rates ===")
@@ -1039,7 +1121,8 @@ def main():
     print("BTC Spot Data Pipeline - Complete")
     print(f"CSV Export: {'ENABLED' if EXPORT_CSV else 'DISABLED'}")
     print("=" * 60)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
